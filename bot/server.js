@@ -1,12 +1,12 @@
 import 'dotenv/config';
 import http from 'node:http';
-import { createHmac, timingSafeEqual, randomBytes } from 'node:crypto';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 
 const TG_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
-const ADMIN_CODE = process.env.ADMIN_CODE;
+const ADMIN_TELEGRAM_IDS = new Set((process.env.ADMIN_TELEGRAM_IDS || '').split(',').map(id => id.trim()).filter(id => /^\\d+$/.test(id)));
 const SUPABASE_URL = process.env.SUPABASE_URL?.replace(/\/+$/, '');
 const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
-if (!TG_TOKEN || !ADMIN_CODE || !SUPABASE_URL || !SUPABASE_SERVICE_KEY) {
+if (!TG_TOKEN || ADMIN_TELEGRAM_IDS.size === 0 || !SUPABASE_URL || !SUPABASE_SERVICE_KEY) {
   console.error('Missing required environment variables. Check Render Environment.');
   process.exit(1);
 }
@@ -17,8 +17,6 @@ const MAIN_SITE_URL = 'https://smilestore-m8kq.onrender.com';
 const headers = { apikey: SUPABASE_SERVICE_KEY, Authorization: `Bearer ${SUPABASE_SERVICE_KEY}` };
 let offset = 0;
 const sessions = new Map();
-const admins = new Set();
-const failedCodes = new Map();
 const products = new Map();
 const statusLabels = { available:'В наличии', preorder:'Предзаказ', unavailable:'Нет в наличии' };
 const categoryLabels = { brush:'Щётки', paste:'Пасты', floss:'Зубная нить', mouthwash:'Ополаскиватели', irrigator:'Ирригаторы', care:'Дополнительный уход' };
@@ -51,7 +49,7 @@ const serverHttp = http.createServer(async (req, res) => {
   if (url.pathname.startsWith('/api/admin/')) {
     try {
       const initAdminId = verifyTelegramInitData(req.headers['x-telegram-init-data']);
-      if (!initAdminId || !(await isRegisteredAdmin(initAdminId))) { console.warn('Admin authorization rejected: invalid Telegram initData'); sendJson(401,{error:'Нет доступа.'}); return; }
+      if (!initAdminId || !isAllowedAdmin(initAdminId)) { console.warn('Admin authorization rejected: invalid Telegram initData'); sendJson(401,{error:'Нет доступа.'}); return; }
       if (url.pathname === '/api/admin/products' && req.method === 'GET') { sendJson(200, await getProducts()); return; }
       if (url.pathname === '/api/admin/products' && req.method === 'POST') {
         const b=await readJson(req); const p=cleanProduct(b);
@@ -118,9 +116,7 @@ async function uploadImage(fileId){
  if(!up.ok) throw new Error('Storage upload '+up.status+' '+await up.text());
  return `${SUPABASE_URL}/storage/v1/object/public/smilestore-images/${path}`;
 }
-function admin(chat){return admins.has(String(chat));}
-async function isRegisteredAdmin(id){const r=await fetch(SUPABASE_URL+'/rest/v1/smilestore_admins?select=telegram_id&telegram_id=eq.'+encodeURIComponent(id)+'&limit=1',{headers});if(!r.ok)throw new Error('Admin lookup '+r.status);return (await r.json()).length>0;}
-async function registerAdmin(id){const r=await fetch(SUPABASE_URL+'/rest/v1/smilestore_admins?on_conflict=telegram_id',{method:'POST',headers:{...headers,'content-type':'application/json','Prefer':'resolution=merge-duplicates,return=minimal'},body:JSON.stringify({telegram_id:id})});if(!r.ok)throw new Error('Admin registration '+r.status+' '+await r.text());}
+function isAllowedAdmin(id){return ADMIN_TELEGRAM_IDS.has(String(id ?? ''));}
 function verifyTelegramInitData(raw){try{if(!raw||typeof raw!=='string')return null;const params=new URLSearchParams(raw);const hash=params.get('hash');if(!hash||!/^[a-f0-9]{64}$/i.test(hash))return null;const authDate=Number(params.get('auth_date'));if(!authDate||Date.now()/1000-authDate>86400||authDate-Date.now()/1000>60)return null;const pairs=[...params.entries()].filter(([k])=>k!=='hash').sort(([a],[b])=>a<b?-1:a>b?1:0).map(([k,v])=>k+'='+v);const secret=createHmac('sha256','WebAppData').update(TG_TOKEN).digest();const check=createHmac('sha256',secret).update(pairs.join('\n')).digest('hex');const supplied=Buffer.from(hash,'hex'),expected=Buffer.from(check,'hex');if(supplied.length!==expected.length||!timingSafeEqual(supplied,expected))return null;const user=JSON.parse(params.get('user')||'{}');return user.id?String(user.id):null;}catch{return null;}}
 async function readJson(req){let raw='';for await(const chunk of req){raw+=chunk;if(raw.length>12*1024*1024)throw new Error('Request too large');}return JSON.parse(raw||'{}');}
 function cleanProduct(b){const allowed=['brush','paste','floss','mouthwash','irrigator','care'];return {name:String(b.name||'').trim().slice(0,100),category:allowed.includes(b.category)?b.category:'care',description:String(b.description||'').trim().slice(0,500),usage_instructions:String(b.usage_instructions||'').trim().slice(0,1200),price:Number(b.price),status:['available','preorder','unavailable'].includes(b.status)?b.status:'available',...(b.image_url?{image_url:String(b.image_url)}:{})};}
@@ -137,19 +133,15 @@ async function statusList(chat){
  await send(chat,'Выберите товар для изменения наличия:',{inline_keyboard:list.map(p=>[{text:p.name,callback_data:`stock:${p.id}`}])});
 }
 async function handleMessage(m){
- const chat=m.chat.id, txt=m.text||'', s=session(chat);
- if(txt==='/start'){
-   reset(chat);
-   try { if(await isRegisteredAdmin(m.from.id)){admins.add(String(chat));await send(chat,'Здравствуйте! Админ-панель SmileStore готова к работе.',mainMenu);}
-   else await send(chat,'Здравствуйте! Я бот управления <b>SmileStore</b>. Для первого подключения введите код администратора. Повторно вводить его после регистрации не потребуется.'); }
-   catch(e){console.error('Admin check:',e);await send(chat,'Не удалось проверить доступ. Попробуйте позже.');}
+ const chat=m.chat.id, txt=m.text||'';
+ if(!isAllowedAdmin(m.from?.id)){
+   if(txt==='/start') await send(chat,'⛔ У вас нет доступа к админ-панели SmileStore.');
    return;
  }
- if(!admin(chat)){
-   const now=Date.now(), attempt=failedCodes.get(String(chat))||{count:0,blockedUntil:0};
-   if(attempt.blockedUntil>now){await send(chat,'⏳ Слишком много попыток. Попробуйте позже.');return;}
-   if(txt.trim()===ADMIN_CODE){try{await registerAdmin(m.from.id);admins.add(String(chat));failedCodes.delete(String(chat));reset(chat);await send(chat,'✅ Администратор зарегистрирован. Теперь код больше не понадобится.',mainMenu);}catch(e){console.error('Admin registration:',e);await send(chat,'Не удалось сохранить доступ. Попробуйте позже.');}}
-   else {attempt.count++;if(attempt.count>=5){attempt.count=0;attempt.blockedUntil=now+10*60*1000;}failedCodes.set(String(chat),attempt);await send(chat,attempt.blockedUntil>now?'⛔ 5 неверных попыток. Вход временно заблокирован на 10 минут.':'⛔ Код не подходит.');}
+ const s=session(chat);
+ if(txt==='/start'){
+   reset(chat);
+   await send(chat,'Здравствуйте! Админ-панель SmileStore готова к работе.',mainMenu);
    return;
  }
  if(txt==='➕ Добавить товар'){reset(chat);const fresh=session(chat);fresh.action='add_photo';await send(chat,'Отправьте фотографию товара.');return;}
@@ -170,7 +162,7 @@ async function handleMessage(m){
 }
 async function callback(q){
  const chat=q.message.chat.id,data=q.data;await tg('answerCallbackQuery',{callback_query_id:q.id});
- if(!admin(chat))return;
+ if(!isAllowedAdmin(q.from?.id))return;
  if(data.startsWith('pick:')){
   const [,mode,id]=data.split(':');const list=await getProducts();const p=list.find(x=>String(x.id)===id);if(!p)return;
   const s=session(chat);s.product=p;
