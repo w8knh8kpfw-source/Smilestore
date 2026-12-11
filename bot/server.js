@@ -6,7 +6,7 @@ const TG_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const ADMIN_TELEGRAM_IDS = new Set((process.env.ADMIN_TELEGRAM_IDS || '').split(',').map(id => id.trim()).filter(id => /^\d+$/.test(id)));
 const SUPABASE_URL = process.env.SUPABASE_URL?.replace(/\/+$/, '');
 const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
-if (!TG_TOKEN || ADMIN_TELEGRAM_IDS.size === 0 || !SUPABASE_URL || !SUPABASE_SERVICE_KEY) {
+if (!TG_TOKEN || !SUPABASE_URL || !SUPABASE_SERVICE_KEY) {
   console.error('Missing required environment variables. Check Render Environment.');
   process.exit(1);
 }
